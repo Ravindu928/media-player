@@ -1,0 +1,17 @@
+[package]
+name = "vidplayer"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "A desktop video and audio player built on mpv and egui"
+
+[dependencies]
+eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
+libloading = "0.9.1"
+pollster = "1.0.3"
+rfd = "0.18"
+serde_json = "1.0.158"
+
+[profile.release]
+lto = "thin"
+strip = true
