@@ -2,21 +2,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod engine;
+mod fonts;
 mod icons;
-mod mpv;
 mod player;
 mod video;
 
 use eframe::egui;
 
-const HELP: &str = "\
-Usage: vidplayer [--mpv-option=value ...] [file, folder or URL ...]
-
-Any mpv option can be passed, for example --hwdec=no or --sub-scale=1.5";
+const HELP: &str = "Usage: vidplayer [file, folder or URL ...]";
 
 fn main() -> eframe::Result {
-    let (options, files) = split_args(std::env::args().skip(1));
-    if options.iter().any(|(name, _)| name == "help") {
+    let files: Vec<String> = std::env::args().skip(1).collect();
+    if files.iter().any(|f| f == "--help" || f == "-h") {
         println!("{HELP}");
         return Ok(());
     }
@@ -34,40 +32,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Vid Player",
         native_options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc, &options, &files)))),
+        Box::new(|cc| Ok(Box::new(app::App::new(cc, &files)))),
     )
-}
-
-/// Separates `--name=value` options for mpv from the files to open.
-fn split_args(args: impl Iterator<Item = String>) -> (Vec<(String, String)>, Vec<String>) {
-    let mut options = Vec::new();
-    let mut files = Vec::new();
-    let mut only_files = false;
-    for arg in args {
-        match arg.strip_prefix("--") {
-            Some("") if !only_files => only_files = true,
-            Some(option) if !only_files => {
-                let (name, value) = option.split_once('=').unwrap_or((option, "yes"));
-                options.push((name.to_owned(), value.to_owned()));
-            }
-            _ => files.push(arg),
-        }
-    }
-    (options, files)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn splits_arguments() {
-        let args = ["--hwdec=no", "a.mp4", "--mute", "--", "--b.mp4"].map(String::from);
-        let (options, files) = split_args(args.into_iter());
-        assert_eq!(
-            options,
-            [("hwdec", "no"), ("mute", "yes")].map(|(a, b)| (a.to_owned(), b.to_owned()))
-        );
-        assert_eq!(files, ["a.mp4", "--b.mp4"]);
-    }
 }

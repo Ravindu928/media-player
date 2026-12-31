@@ -1,39 +1,38 @@
-//! Playback state and actions, independent of how the interface looks.
+//! The playlist and the actions of the interface, on top of the engine.
 
-use std::path::Path;
-use std::rc::Rc;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use serde_json::Value as Json;
-
-use crate::mpv::{Event, Kind, Mpv, Value};
+use crate::engine::subtitles::{self, is_subtitle};
+use crate::engine::{Engine, TrackKind, VideoFrame};
 
 pub const MAX_VOLUME: f64 = 130.0;
-const SUBTITLE_EXTENSIONS: &[&str] = &["srt", "ass", "ssa", "vtt", "sub", "sup", "idx"];
 pub const MEDIA_EXTENSIONS: &[&str] = &[
     "mp4", "mkv", "webm", "avi", "mov", "m4v", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "3gp",
     "ogv", "mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "aiff", "m3u", "m3u8",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Track {
-    pub id: i64,
-    pub kind: String,
+pub struct TrackEntry {
+    pub id: usize,
+    pub kind: TrackKind,
     pub label: String,
     pub selected: bool,
-    pub album_art: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaylistItem {
+    pub path: String,
     pub name: String,
     pub current: bool,
 }
 
 pub struct Player {
-    pub mpv: Rc<Mpv>,
+    engine: Engine,
     pub position: f64,
     pub duration: f64,
     pub paused: bool,
+    pub playing: bool,
     pub volume: f64,
     pub muted: bool,
     pub speed: f64,
@@ -41,53 +40,28 @@ pub struct Player {
     pub idle: bool,
     pub ended: bool,
     pub title: String,
-    pub tracks: Vec<Track>,
+    pub tracks: Vec<TrackEntry>,
     pub playlist: Vec<PlaylistItem>,
     pub error: Option<String>,
-    subtitle_position: i32,
+    pub next_frame: Option<Duration>,
+    pub has_video: bool,
+    has_cover: bool,
+    /// The file finished opening, so its subtitles were looked for.
+    ready: bool,
+    /// A new file was started since [`Self::take_opened`] was last called.
+    opened: bool,
+    subtitle_track: Option<usize>,
+    subtitle_files: Vec<(usize, String)>,
 }
 
 impl Player {
-    pub fn new(
-        extra_options: &[(String, String)],
-        notify: impl Fn() + Send + Sync + 'static,
-    ) -> Result<Self, String> {
-        let mut options: Vec<(String, String)> = [
-            ("vo", "libmpv"),
-            ("hwdec", "auto-safe"),
-            ("idle", "yes"),
-            // Stay on the last frame at the end instead of closing the file.
-            ("keep-open", "yes"),
-            ("sub-auto", "fuzzy"),
-            ("osd-level", "0"),
-            ("ytdl", "no"),
-            ("volume-max", "130"),
-        ]
-        .map(|(k, v)| (k.to_owned(), v.to_owned()))
-        .to_vec();
-        options.extend_from_slice(extra_options);
-
-        let mpv = Mpv::new(&options, notify)?;
-        for (name, kind) in [
-            ("time-pos", Kind::Double),
-            ("duration", Kind::Double),
-            ("pause", Kind::Flag),
-            ("volume", Kind::Double),
-            ("mute", Kind::Flag),
-            ("speed", Kind::Double),
-            ("idle-active", Kind::Flag),
-            ("eof-reached", Kind::Flag),
-            ("media-title", Kind::Text),
-            ("track-list", Kind::Text),
-            ("playlist", Kind::Text),
-        ] {
-            mpv.observe(name, kind);
-        }
+    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
         Ok(Self {
-            mpv: Rc::new(mpv),
+            engine: Engine::new(notify)?,
             position: 0.0,
             duration: 0.0,
             paused: false,
+            playing: false,
             volume: 100.0,
             muted: false,
             speed: 1.0,
@@ -97,171 +71,306 @@ impl Player {
             tracks: Vec::new(),
             playlist: Vec::new(),
             error: None,
-            subtitle_position: 100,
+            next_frame: None,
+            has_video: false,
+            has_cover: false,
+            ready: false,
+            opened: false,
+            subtitle_track: None,
+            subtitle_files: Vec::new(),
         })
     }
 
-    /// Applies everything mpv reported since the last call.
+    /// Takes over what happened in the engine since the last call.
     pub fn update(&mut self) {
-        while let Some(event) = self.mpv.poll_event() {
-            match event {
-                Event::Property(name, value) => self.apply(&name, value),
-                Event::FileLoaded => self.error = None,
-                Event::FileFailed(e) => self.error = Some(format!("Could not play this file: {e}")),
-                Event::CommandFailed(e) => eprintln!("mpv command failed: {e}"),
-                Event::Shutdown => break,
+        if self.idle {
+            return;
+        }
+        let status = self.engine.status();
+        if let Some(error) = status.error {
+            let name = self.current_name();
+            self.error = Some(format!("Could not play {name}: {error}"));
+            if !status.opened {
+                if !self.advance() {
+                    self.close();
+                }
+                return;
+            }
+        }
+        if status.opened && !self.ready {
+            self.ready = true;
+            self.find_subtitles(&status.tracks);
+        }
+        self.position = status.position;
+        self.duration = status.duration;
+        self.playing = status.playing;
+        self.has_video = status.has_video;
+        self.has_cover = status.has_cover || self.has_cover;
+        self.next_frame = status.next_frame;
+        self.title = status.title.unwrap_or_else(|| self.current_name());
+
+        self.tracks = status
+            .tracks
+            .into_iter()
+            .map(|t| TrackEntry {
+                selected: Some(t.id) == status.audio_track || Some(t.id) == self.subtitle_track,
+                id: t.id,
+                kind: t.kind,
+                label: t.label,
+            })
+            .collect();
+        self.tracks
+            .extend(self.subtitle_files.iter().map(|(id, name)| TrackEntry {
+                id: *id,
+                kind: TrackKind::Subtitle,
+                label: name.clone(),
+                selected: Some(*id) == self.subtitle_track,
+            }));
+
+        self.ended = status.ended && !self.advance();
+    }
+
+    fn find_subtitles(&mut self, tracks: &[crate::engine::Track]) {
+        let inside = tracks.iter().find(|t| t.kind == TrackKind::Subtitle);
+        self.subtitle_track = inside.map(|t| t.id);
+        let Some(path) = self.current_index().map(|i| self.playlist[i].path.clone()) else {
+            return;
+        };
+        if is_url(&path) {
+            return;
+        }
+        // Added last to first, so that the first one ends up selected.
+        for file in subtitles::files_beside(Path::new(&path)).iter().rev() {
+            if let Err(e) = self.add_subtitles(file) {
+                eprintln!("{}: {e}", file.display());
             }
         }
     }
 
-    fn apply(&mut self, name: &str, value: Value) {
-        let number = match value {
-            Value::Double(v) => v,
-            _ => 0.0,
-        };
-        let flag = value == Value::Flag(true);
-        let text = match value {
-            Value::Text(t) => t,
-            _ => String::new(),
-        };
-        match name {
-            "time-pos" => self.position = number,
-            "duration" => self.duration = number,
-            "pause" => self.paused = flag,
-            "volume" => self.volume = number,
-            "mute" => self.muted = flag,
-            "speed" => self.speed = number,
-            "idle-active" => self.idle = flag,
-            "eof-reached" => self.ended = flag,
-            "media-title" => self.title = text,
-            "track-list" => self.tracks = parse_tracks(&text),
-            "playlist" => self.playlist = parse_playlist(&text),
-            _ => {}
-        }
+    fn add_subtitles(&mut self, path: &Path) -> Result<(), String> {
+        let id = self.engine.add_subtitles(path)?;
+        let name = path.to_string_lossy();
+        self.subtitle_files.push((id, display_name(&name)));
+        self.subtitle_track = Some(id);
+        Ok(())
     }
 
     /// Opens files, folders or URLs. The first one starts right away unless
     /// `append` is set. Subtitle files are added to what is playing.
     pub fn open(&mut self, paths: &[String], append: bool) {
-        let mut append = append;
-        for path in paths {
-            if is_subtitle(path) && !self.idle {
-                self.mpv.command(&["sub-add", path, "select"]);
-                continue;
-            }
-            let mode = if append { "append-play" } else { "replace" };
-            self.mpv.command(&["loadfile", path, mode]);
-            append = true;
-        }
         self.error = None;
-        self.mpv.set("pause", "no");
+        let mut media = Vec::new();
+        for path in paths {
+            if is_subtitle(Path::new(path)) {
+                let result = if self.idle {
+                    Err("open a video first".to_owned())
+                } else {
+                    self.add_subtitles(Path::new(path))
+                };
+                if let Err(e) = result {
+                    self.error = Some(format!("Could not add {}: {e}", display_name(path)));
+                }
+            } else {
+                media.extend(expand(path));
+            }
+        }
+        if media.is_empty() {
+            if self.error.is_none()
+                && !paths.is_empty()
+                && !paths.iter().all(|p| is_subtitle(Path::new(p)))
+            {
+                self.error = Some("There is nothing to play there".to_owned());
+            }
+            return;
+        }
+        let start = if append { self.playlist.len() } else { 0 };
+        if !append {
+            self.playlist.clear();
+        }
+        self.playlist
+            .extend(media.into_iter().map(|path| PlaylistItem {
+                name: display_name(&path),
+                path,
+                current: false,
+            }));
+        if self.idle || !append {
+            self.play_index(start);
+        }
     }
 
-    pub fn toggle_pause(&self) {
+    pub fn play_index(&mut self, index: usize) {
+        if index >= self.playlist.len() {
+            return;
+        }
+        self.error = None;
+        self.start(index);
+    }
+
+    /// Keeps the error on screen, unlike [`Self::play_index`].
+    fn start(&mut self, index: usize) {
+        for (i, item) in self.playlist.iter_mut().enumerate() {
+            item.current = i == index;
+        }
+        self.reset();
+        self.idle = false;
+        self.opened = true;
+        self.title = self.current_name();
+        self.set_paused(false);
+        self.engine.open(&self.playlist[index].path);
+    }
+
+    fn reset(&mut self) {
+        self.position = 0.0;
+        self.duration = 0.0;
+        self.playing = false;
+        self.ended = false;
+        self.ready = false;
+        self.has_video = false;
+        self.has_cover = false;
+        self.next_frame = None;
+        self.tracks.clear();
+        self.subtitle_files.clear();
+        self.subtitle_track = None;
+    }
+
+    fn close(&mut self) {
+        self.engine.close();
+        self.reset();
+        self.idle = true;
+        self.opened = true;
+        for item in &mut self.playlist {
+            item.current = false;
+        }
+    }
+
+    /// Goes on to the next file, if there is one.
+    fn advance(&mut self) -> bool {
+        match self.current_index() {
+            Some(i) if i + 1 < self.playlist.len() => {
+                self.start(i + 1);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn take_frame(&mut self) -> Option<VideoFrame> {
+        self.engine.take_frame()
+    }
+
+    /// Whether the picture on screen belongs to an earlier file.
+    pub fn take_opened(&mut self) -> bool {
+        std::mem::take(&mut self.opened)
+    }
+
+    pub fn subtitle(&self) -> Option<String> {
+        self.engine.subtitle(self.subtitle_track?)
+    }
+
+    fn set_paused(&mut self, paused: bool) {
+        self.paused = paused;
+        self.engine.set_paused(paused);
+    }
+
+    pub fn toggle_pause(&mut self) {
         if self.idle {
             return;
         }
         if self.ended {
-            self.mpv.command(&["seek", "0", "absolute"]);
-            self.mpv.set("pause", "no");
+            self.seek_to(0.0, true);
+            self.set_paused(false);
         } else {
-            self.mpv.command(&["cycle", "pause"]);
+            self.set_paused(!self.paused);
         }
     }
 
-    pub fn seek_by(&self, seconds: f64) {
+    pub fn seek_by(&mut self, seconds: f64) {
         if !self.idle {
-            self.mpv
-                .command(&["seek", &seconds.to_string(), "relative"]);
+            self.seek_to(self.position + seconds, true);
         }
     }
 
     /// `exact` is slower than jumping to a nearby keyframe.
-    pub fn seek_to(&self, seconds: f64, exact: bool) {
-        let mode = if exact {
-            "absolute+exact"
-        } else {
-            "absolute+keyframes"
-        };
-        self.mpv.command(&["seek", &seconds.to_string(), mode]);
+    pub fn seek_to(&mut self, seconds: f64, exact: bool) {
+        self.engine.seek(seconds, exact);
+        // Pressing a key twice within one update moves twice as far.
+        self.position = seconds.clamp(0.0, self.duration.max(0.0));
+        self.ended = false;
     }
 
     pub fn set_volume(&mut self, volume: f64) {
         self.volume = volume.clamp(0.0, MAX_VOLUME);
-        self.mpv.set("volume", &self.volume.to_string());
-        if self.muted {
-            self.toggle_mute();
-        }
+        self.muted = false;
+        self.apply_volume();
     }
 
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
-        self.mpv.set("mute", if self.muted { "yes" } else { "no" });
+        self.apply_volume();
+    }
+
+    fn apply_volume(&mut self) {
+        // Loudness is felt in ratios, so a straight line would do most of its
+        // work in the lowest part of the slider.
+        let gain = if self.muted {
+            0.0
+        } else {
+            (self.volume / 100.0).powi(3)
+        };
+        self.engine.set_gain(gain as f32);
     }
 
     pub fn set_speed(&mut self, speed: f64) {
         self.speed = speed.clamp(0.25, 4.0);
-        self.mpv.set("speed", &self.speed.to_string());
+        self.engine.set_speed(self.speed);
     }
 
-    pub fn step_frame(&self, forward: bool) {
-        if !self.idle {
-            let command = if forward {
-                "frame-step"
-            } else {
-                "frame-back-step"
-            };
-            self.mpv.command(&[command]);
+    /// Moves by one picture. `shown` is the start and length of the current one.
+    pub fn step_frame(&mut self, forward: bool, shown: Option<(f64, f64)>) {
+        let (false, Some((start, length))) = (self.idle || !self.has_video, shown) else {
+            return;
+        };
+        self.set_paused(true);
+        if forward {
+            self.engine.step_forward();
+        } else {
+            self.engine.seek((start - length * 0.5).max(0.0), true);
         }
     }
 
-    pub fn next(&self) {
-        if self
-            .current_index()
-            .is_some_and(|i| i + 1 < self.playlist.len())
-        {
-            self.mpv.command(&["playlist-next"]);
-            self.mpv.set("pause", "no");
+    pub fn next(&mut self) {
+        if let Some(i) = self.current_index() {
+            self.play_index(i + 1);
         }
     }
 
     /// Goes back to the start, or to the previous item when near the start.
-    pub fn previous(&self) {
-        if self.position > 3.0 || self.current_index().unwrap_or(0) == 0 {
-            if !self.idle {
-                self.seek_to(0.0, true);
-            }
-        } else {
-            self.mpv.command(&["playlist-prev"]);
-            self.mpv.set("pause", "no");
+    pub fn previous(&mut self) {
+        match self.current_index() {
+            Some(i) if i > 0 && self.position <= 3.0 => self.play_index(i - 1),
+            Some(_) => self.seek_to(0.0, true),
+            None => {}
         }
     }
 
-    pub fn play_index(&self, index: usize) {
-        self.mpv
-            .command(&["playlist-play-index", &index.to_string()]);
-        self.mpv.set("pause", "no");
+    pub fn remove_index(&mut self, index: usize) {
+        if index >= self.playlist.len() {
+            return;
+        }
+        let was_current = self.playlist.remove(index).current;
+        if was_current {
+            if index < self.playlist.len() {
+                self.play_index(index);
+            } else {
+                self.close();
+            }
+        }
     }
 
-    pub fn remove_index(&self, index: usize) {
-        self.mpv.command(&["playlist-remove", &index.to_string()]);
-    }
-
-    pub fn select_track(&self, kind: &str, id: Option<i64>) {
-        let property = match kind {
-            "audio" => "aid",
-            "sub" => "sid",
-            _ => return,
-        };
-        let id = id.map_or("no".to_owned(), |id| id.to_string());
-        self.mpv.set(property, &id);
-    }
-
-    /// Height of the subtitles in percent, where 100 is the bottom.
-    pub fn set_subtitle_position(&mut self, percent: i32) {
-        if percent != self.subtitle_position {
-            self.subtitle_position = percent;
-            self.mpv.set("sub-pos", &percent.to_string());
+    pub fn select_track(&mut self, kind: TrackKind, id: Option<usize>) {
+        match kind {
+            TrackKind::Audio => self.engine.select_audio(id),
+            TrackKind::Subtitle => self.subtitle_track = id,
         }
     }
 
@@ -269,68 +378,82 @@ impl Player {
         self.playlist.iter().position(|item| item.current)
     }
 
-    /// Whether there are moving pictures, as opposed to audio with a cover.
-    pub fn has_video(&self) -> bool {
-        self.tracks
-            .iter()
-            .any(|t| t.kind == "video" && t.selected && !t.album_art)
+    fn current_name(&self) -> String {
+        self.current_index()
+            .map(|i| self.playlist[i].name.clone())
+            .unwrap_or_default()
     }
 
     pub fn has_picture(&self) -> bool {
-        self.tracks.iter().any(|t| t.kind == "video" && t.selected)
+        self.has_video || self.has_cover
     }
 }
 
-fn parse_tracks(json: &str) -> Vec<Track> {
-    let list: Vec<Json> = serde_json::from_str(json).unwrap_or_default();
-    list.iter()
-        .filter_map(|t| {
-            let id = t["id"].as_i64()?;
-            let details: Vec<&str> = ["title", "lang", "codec"]
-                .iter()
-                .filter_map(|key| t[*key].as_str())
-                .collect();
-            Some(Track {
-                id,
-                kind: t["type"].as_str()?.to_owned(),
-                label: format!("{id}: {}", details.join(", ")),
-                selected: t["selected"].as_bool().unwrap_or(false),
-                album_art: t["albumart"].as_bool().unwrap_or(false),
-            })
-        })
-        .collect()
+fn is_url(path: &str) -> bool {
+    path.contains("://")
 }
 
-fn parse_playlist(json: &str) -> Vec<PlaylistItem> {
-    let list: Vec<Json> = serde_json::from_str(json).unwrap_or_default();
-    list.iter()
-        .map(|item| {
-            let file = item["filename"].as_str().unwrap_or_default();
-            let name = item["title"]
-                .as_str()
-                .map_or_else(|| display_name(file), str::to_owned);
-            PlaylistItem {
-                name,
-                current: item["current"].as_bool().unwrap_or(false),
+/// Lists the media files behind a path: a folder's, a playlist's, or itself.
+fn expand(path: &str) -> Vec<String> {
+    if is_url(path) {
+        return vec![path.to_owned()];
+    }
+    let file = Path::new(path);
+    if file.is_dir() {
+        let Ok(entries) = std::fs::read_dir(file) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|p| p.is_file() && has_extension(p, MEDIA_EXTENSIONS))
+            .collect();
+        files.sort();
+        return files
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+    }
+    if has_extension(file, &["m3u", "m3u8"])
+        && let Ok(text) = std::fs::read(file)
+    {
+        let text = String::from_utf8_lossy(&text);
+        // The same format also describes streams in pieces, which FFmpeg reads.
+        if !text.contains("#EXT-X-") {
+            return parse_m3u(&text, file.parent().unwrap_or(Path::new("")));
+        }
+    }
+    vec![path.to_owned()]
+}
+
+fn parse_m3u(text: &str, folder: &Path) -> Vec<String> {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            if is_url(line) {
+                line.to_owned()
+            } else {
+                folder.join(line).to_string_lossy().into_owned()
             }
         })
         .collect()
 }
 
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| extensions.contains(&e.to_lowercase().as_str()))
+}
+
 fn display_name(path: &str) -> String {
-    if path.contains("://") {
+    if is_url(path) {
         return path.to_owned();
     }
     Path::new(path)
         .file_name()
         .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
-}
-
-pub fn is_subtitle(path: &str) -> bool {
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| SUBTITLE_EXTENSIONS.contains(&e.to_lowercase().as_str()))
 }
 
 pub fn format_time(seconds: f64) -> String {
@@ -356,31 +479,17 @@ mod tests {
     }
 
     #[test]
-    fn recognises_subtitles() {
-        assert!(is_subtitle("/a/b.SRT"));
-        assert!(!is_subtitle("/a/b.mkv"));
-        assert!(!is_subtitle("srt"));
+    fn reads_playlists() {
+        let text = "#EXTM3U\n#EXTINF:3,One\none.mp3\r\n\nhttps://x.test/a\n/abs/two.mp3\n";
+        assert_eq!(
+            parse_m3u(text, Path::new("/music")),
+            ["/music/one.mp3", "https://x.test/a", "/abs/two.mp3"]
+        );
     }
 
     #[test]
-    fn parses_tracks() {
-        let tracks = parse_tracks(
-            r#"[{"id":1,"type":"video","codec":"h264","selected":true,"albumart":false},
-                {"id":2,"type":"audio","lang":"en","title":"Main","codec":"aac"}]"#,
-        );
-        assert_eq!(tracks.len(), 2);
-        assert!(tracks[0].selected && !tracks[1].selected);
-        assert_eq!(tracks[1].label, "2: Main, en, aac");
-        assert!(parse_tracks("").is_empty());
-    }
-
-    #[test]
-    fn parses_playlist() {
-        let items = parse_playlist(
-            r#"[{"filename":"/v/one.mp4","current":true},{"filename":"https://x.test/a"}]"#,
-        );
-        assert_eq!(items[0].name, "one.mp4");
-        assert!(items[0].current);
-        assert_eq!(items[1].name, "https://x.test/a");
+    fn names_items() {
+        assert_eq!(display_name("/v/one.mp4"), "one.mp4");
+        assert_eq!(display_name("https://x.test/a"), "https://x.test/a");
     }
 }

@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, CursorIcon, FontId, Key, Layout, Modifiers, Rect,
-    RichText, Sense, Stroke, Ui, UiBuilder, ViewportCommand, pos2, vec2,
+    RichText, Sense, Stroke, Ui, UiBuilder, ViewportCommand, pos2, text::LayoutJob, vec2,
 };
 
+use crate::engine::TrackKind;
+use crate::fonts::FallbackFonts;
 use crate::icons::Icon;
 use crate::player::{MAX_VOLUME, MEDIA_EXTENSIONS, Player, format_time};
 use crate::video::VideoSurface;
@@ -37,22 +39,18 @@ const SHORTCUTS: &[(&str, &str)] = &[
 
 pub enum App {
     Ready(Box<PlayerUi>),
-    /// mpv could not start; the message explains why.
+    /// The player could not start; the message explains why.
     Broken(String),
 }
 
 impl App {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        options: &[(String, String)],
-        files: &[String],
-    ) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, files: &[String]) -> Self {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         cc.egui_ctx.all_styles_mut(|style| {
             style.visuals.selection.bg_fill = ACCENT;
             style.visuals.selection.stroke = Stroke::new(1.0, Color32::BLACK);
         });
-        match PlayerUi::new(cc, options, files) {
+        match PlayerUi::new(cc, files) {
             Ok(ui) => Self::Ready(Box::new(ui)),
             Err(e) => {
                 eprintln!("{e}");
@@ -64,7 +62,7 @@ impl App {
 
 impl eframe::App for App {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Runs while minimised too, so mpv's event queue never fills up.
+        // Runs while minimised too, so the playlist goes on.
         if let Self::Ready(app) = self {
             app.player.update();
         }
@@ -85,22 +83,12 @@ impl eframe::App for App {
 }
 
 fn show_broken(ui: &mut Ui, message: &str) {
-    let hint = if cfg!(target_os = "windows") {
-        "Put libmpv-2.dll in the same folder as vidplayer.exe, then start it again."
-    } else if cfg!(target_os = "macos") {
-        "Install mpv with \"brew install mpv\", then start the player again."
-    } else {
-        "Install libmpv (libmpv2 on Debian and Ubuntu, mpv-libs on Fedora, mpv on Arch), \
-         then start the player again."
-    };
     egui::CentralPanel::default().show(ui, |ui| {
         ui.vertical_centered(|ui| {
             ui.add_space(ui.available_height() * 0.3);
             ui.heading("The player could not start");
             ui.add_space(8.0);
-            ui.label(hint);
-            ui.add_space(8.0);
-            ui.weak(message);
+            ui.label(message);
         });
     });
 }
@@ -117,18 +105,14 @@ pub struct PlayerUi {
     show_playlist: bool,
     show_shortcuts: bool,
     window_title: String,
+    fonts: FallbackFonts,
 }
 
 impl PlayerUi {
-    fn new(
-        cc: &eframe::CreationContext<'_>,
-        options: &[(String, String)],
-        files: &[String],
-    ) -> Result<Self, String> {
+    fn new(cc: &eframe::CreationContext<'_>, files: &[String]) -> Result<Self, String> {
         let ctx = cc.egui_ctx.clone();
-        let mut player = Player::new(options, move || ctx.request_repaint())?;
-        // mpv needs its renderer before the first file is opened.
-        let video = VideoSurface::new(cc, player.mpv.clone())?;
+        let mut player = Player::new(move || ctx.request_repaint())?;
+        let video = VideoSurface::new(cc)?;
         if !files.is_empty() {
             player.open(files, false);
         }
@@ -143,6 +127,7 @@ impl PlayerUi {
             show_playlist: false,
             show_shortcuts: false,
             window_title: String::new(),
+            fonts: FallbackFonts::default(),
         })
     }
 
@@ -240,8 +225,8 @@ impl PlayerUi {
                 Key::L => self.player.seek_by(10.0),
                 Key::ArrowUp => self.player.set_volume(self.player.volume + 5.0),
                 Key::ArrowDown => self.player.set_volume(self.player.volume - 5.0),
-                Key::Comma => self.player.step_frame(false),
-                Key::Period => self.player.step_frame(true),
+                Key::Comma => self.player.step_frame(false, self.video.position()),
+                Key::Period => self.player.step_frame(true, self.video.position()),
                 _ => {}
             }
             self.last_activity = Instant::now();
@@ -283,13 +268,22 @@ impl PlayerUi {
         let rect = ui.max_rect();
         let response = ui.allocate_rect(rect, Sense::click());
 
-        // Keep the texture up to date even when idle: mpv waits for its frames.
+        if self.player.take_opened() {
+            self.video.clear();
+        }
+        if let Some(picture) = self.player.take_frame() {
+            self.video.set_frame(picture);
+        }
         let scale = ui.ctx().pixels_per_point();
-        let size = [rect.width(), rect.height()].map(|v| (v * scale).round() as i32);
-        let texture = self.video.texture(frame, size);
-        if !self.player.idle && self.player.has_picture() {
+        if let Some((texture, place)) = self.video.show(frame, rect, scale) {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-            ui.painter().image(texture, rect, uv, Color32::WHITE);
+            ui.painter().image(texture, place, uv, Color32::WHITE);
+        }
+        if self.player.playing {
+            // Come back for the next picture, or to move the seek bar.
+            let limit = Duration::from_millis(100);
+            let next = self.player.next_frame.map_or(limit, |t| t.min(limit));
+            ui.ctx().request_repaint_after(next);
         }
 
         if self.player.idle {
@@ -322,14 +316,12 @@ impl PlayerUi {
         }
 
         let controls_visible = self.controls_visible(ui, rect);
-        // Lift the subtitles above the controls while those are showing.
         let covered = if controls_visible {
-            CONTROLS_HEIGHT / rect.height()
+            CONTROLS_HEIGHT
         } else {
             0.0
         };
-        self.player
-            .set_subtitle_position(100 - (covered * 100.0).round() as i32);
+        self.subtitles(ui, rect.with_max_y(rect.bottom() - covered));
         if controls_visible {
             let bar =
                 Rect::from_min_max(pos2(rect.left(), rect.bottom() - CONTROLS_HEIGHT), rect.max);
@@ -343,6 +335,31 @@ impl PlayerUi {
                 .rect_filled(rect, 0.0, Color32::from_black_alpha(180));
             centered_text(ui, rect.center(), "Drop to play", 26.0, Color32::WHITE);
         }
+    }
+
+    fn subtitles(&mut self, ui: &Ui, area: Rect) {
+        let Some(text) = self.player.subtitle() else {
+            return;
+        };
+        self.fonts.cover(ui.ctx(), &text);
+        let size = (ui.max_rect().height() * 0.055).clamp(16.0, 64.0);
+        let font = FontId::proportional(size);
+        let layout = |color| {
+            let mut job = LayoutJob::simple(text.clone(), font.clone(), color, area.width() * 0.9);
+            job.halign = Align::Center;
+            ui.painter().layout_job(job)
+        };
+        let words = layout(Color32::WHITE);
+        let outline = layout(Color32::BLACK);
+        let place = pos2(area.center().x, area.bottom() - words.size().y - size * 0.5);
+        let width = (size * 0.06).max(1.0);
+        for step in 0..12 {
+            let angle = step as f32 / 12.0 * std::f32::consts::TAU;
+            let shifted = place + width * egui::Vec2::angled(angle);
+            ui.painter()
+                .galley(shifted, outline.clone(), Color32::BLACK);
+        }
+        ui.painter().galley(place, words, Color32::WHITE);
     }
 
     /// Controls hide during video playback once the mouse rests.
@@ -361,7 +378,7 @@ impl PlayerUi {
         }
         if self.player.paused
             || self.player.ended
-            || !self.player.has_video()
+            || !self.player.has_video
             || self.drag.is_some()
             || over_bar
             || egui::Popup::is_any_open(ui.ctx())
@@ -563,16 +580,17 @@ impl PlayerUi {
                 }
             }
         });
-        self.track_menu(ui, "Subtitles", "sub");
-        self.track_menu(ui, "Audio", "audio");
+        self.track_menu(ui, "Subtitles", TrackKind::Subtitle);
+        self.track_menu(ui, "Audio", TrackKind::Audio);
     }
 
-    fn track_menu(&self, ui: &mut Ui, title: &str, kind: &str) {
+    fn track_menu(&mut self, ui: &mut Ui, title: &str, kind: TrackKind) {
         let tracks: Vec<_> = self
             .player
             .tracks
             .iter()
             .filter(|t| t.kind == kind)
+            .cloned()
             .collect();
         ui.add_enabled_ui(!tracks.is_empty(), |ui| {
             ui.menu_button(title, |ui| {

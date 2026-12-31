@@ -1,7 +1,11 @@
 # Vid Player
 
-A desktop video and audio player written in Rust. [mpv](https://mpv.io) decodes
-and plays the files, and [egui](https://github.com/emilk/egui) draws the window.
+A desktop video and audio player written in Rust, with its own playback engine.
+
+FFmpeg's libraries read the files and decode the formats. The engine does the
+rest: buffering, keeping picture and sound together, seeking, changing speed
+without changing pitch, volume, subtitles, and drawing the picture with OpenGL.
+[egui](https://github.com/emilk/egui) draws the window.
 
 - Plays nearly every format (MP4, MKV, WebM, AVI, MP3, FLAC and more)
 - Seek bar, volume up to 130%, speed control, frame stepping, full screen
@@ -10,24 +14,20 @@ and plays the files, and [egui](https://github.com/emilk/egui) draws the window.
 
 ## Run it
 
-You need [Rust](https://rustup.rs) 1.95 or newer, and libmpv version 2, which is loaded when
-the player starts:
+You need [Rust](https://rustup.rs) 1.95 or newer and a few libraries:
 
-| System | Getting libmpv |
+| System | Command |
 | --- | --- |
-| Windows | Put `libmpv-2.dll` next to `vidplayer.exe` ([download the `mpv-dev-x86_64` archive](https://sourceforge.net/projects/mpv-player-windows/files/libmpv/)) |
-| Debian, Ubuntu | `sudo apt install libmpv2` |
-| Fedora | `sudo dnf install mpv-libs` |
-| Arch | `sudo pacman -S mpv` |
-| macOS | `brew install mpv` |
+| Debian, Ubuntu | `sudo apt install build-essential pkg-config libclang-dev libasound2-dev libavcodec-dev libavformat-dev libavutil-dev libswscale-dev libswresample-dev` |
+| Fedora | `sudo dnf install gcc pkgconf clang-devel alsa-lib-devel ffmpeg-free-devel` |
+| Arch | `sudo pacman -S base-devel clang alsa-lib ffmpeg` |
 
 ```sh
 cargo run --release -- video.mp4
 ```
 
-The program is built at `target/release/vidplayer`. On Windows, that folder is
-where `libmpv-2.dll` goes. Any mpv option can be passed too, such as
-`--hwdec=no`.
+The program is built at `target/release/vidplayer`. Developed and tested on
+Linux.
 
 ## Shortcuts
 
@@ -46,11 +46,23 @@ where `libmpv-2.dll` goes. Any mpv option can be passed too, such as
 | O | Open files |
 | ? | Show the shortcuts |
 
+## Not supported yet
+
+- Decoding on the graphics card, so 4K video needs a fast processor
+- Subtitles made of pictures, as on DVDs and Blu-rays, and subtitle styling
+- Deinterlacing
+
 ## Code
 
-- `src/mpv.rs`: the libmpv bindings
-- `src/player.rs`: playback state and actions
-- `src/video.rs`: draws mpv's picture into a texture
-- `src/app.rs`, `src/icons.rs`: the interface
+- `src/engine/`: the playback engine
+  - `demux.rs` reads the file into packet queues
+  - `video.rs` and `audio.rs` decode them, each on its own thread
+  - `state.rs` holds what the threads share, and mixes the sound
+  - `clock.rs` keeps the time that picture and sound follow
+  - `stretch.rs` changes the speed of sound
+  - `subtitles.rs` reads subtitles
+- `src/player.rs`: the playlist and the actions of the interface
+- `src/video.rs`: draws pictures on the graphics card
+- `src/app.rs`, `src/icons.rs`, `src/fonts.rs`: the interface
 
 Run the tests with `cargo test`.
